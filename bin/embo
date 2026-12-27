@@ -5,7 +5,7 @@ Claude decides what looks wrong. This file handles what must not be left to
 judgement: pinning the commit, running strangers' code in a sandbox, quoting
 code from the real file, and refusing findings that have no proof.
 """
-import argparse, json, os, re, shutil, subprocess, sys, tempfile, time, uuid
+import argparse, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time, uuid
 from collections import Counter
 from pathlib import Path
 
@@ -87,15 +87,40 @@ def cmd_scope(a):
         "commit": git(["rev-parse", "HEAD"], src).strip(),
         "commit_date": git(["log", "-1", "--format=%cs"], src).strip(),
         "scoped_at": time.strftime("%Y-%m-%d"),
-        "rules": [f for f in RULE_FILES if (src / f).is_file()],
+        "rules": [f for f in RULE_FILES if (src / f).is_file() and inside(src, src / f)],
     }
     (hunt / "scope.json").write_text(json.dumps(scope, indent=2) + "\n")
-    for d in ("findings", "evidence"):
+    for d in ("findings", "evidence", "patches", "drafts"):
         (hunt / d).mkdir(exist_ok=True)
-    if not source.startswith("https://") and git(["status", "--porcelain"], source).strip():
-        print("NOTE: the folder has uncommitted changes. Embo reads the last commit only.")
     print(json.dumps(scope, indent=2))
+    if not source.startswith("https://"):
+        # Never run `git status` there: that folder's own git config can start programs.
+        print("NOTE: Embo reads the last commit only, not uncommitted changes.")
+    links = [n for n in git(["ls-files", "-z"], src).split("\0")
+             if n and (src / n).is_symlink() and not inside(src, src / n)]
+    if links:
+        print("WARNING: these links point outside the repo. Do not open them:")
+        print("\n".join(f"  {clean(n)}" for n in links))
     print(f"\nHunt folder: {hunt}")
+
+
+def inside(root: Path, path: Path) -> bool:
+    return path.resolve().is_relative_to(root.resolve())
+
+
+def clean(text: str) -> str:
+    """Drop control characters, so a repo cannot drive the reader's terminal."""
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", text)
+
+
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def need_pinned(src: Path, scope: dict):
+    if git(["rev-parse", "HEAD"], src).strip() != scope["commit"] or \
+            git(["status", "--porcelain"], src).strip():
+        raise EmboError("src has changed since it was scoped. Edit in a worktree, not in src.")
 
 
 def tracked_files(src: Path):
@@ -168,21 +193,29 @@ def need_container():
                         "Install: brew install container && container system start")
 
 
-def in_sandbox(image, workdir, command, *, network, log: Path, timeout, extra=None, header=()):
+def in_sandbox(image, workdir, command, *, network, log: Path, timeout, extra=None, about=None):
+    """Run and log. The verdict goes in a separate .json written by the host,
+    so nothing the sandboxed code prints can change it."""
     need_container()
+    record = log.with_suffix(".json")
+    record.unlink(missing_ok=True)
+    marker = f"embo-started-{uuid.uuid4().hex}"
+    asked = command
+    command = ["sh", "-c", 'if [ -f /embo/embo.patch ]; then git apply /embo/embo.patch || exit 125; fi; '
+               'echo "$0"; exec "$@"', marker, *command]
     name = f"embo-{uuid.uuid4().hex[:12]}"
     argv = container_argv(name, image, workdir, command, network=network, extra=extra)
     start = time.time()
     with log.open("w") as fh:
-        fh.write("".join(f"# {h}\n" for h in header))
-        fh.flush()
         try:
             code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=fh,
                                   stderr=subprocess.STDOUT, timeout=timeout).returncode
         except (subprocess.TimeoutExpired, KeyboardInterrupt) as stop:
             subprocess.run(["container", "kill", name], capture_output=True)
             code = 124 if isinstance(stop, subprocess.TimeoutExpired) else 130
-        fh.write(f"\n# exit {code} after {time.time() - start:.1f}s\n")
+    started = marker in log.read_text(errors="replace").splitlines()
+    record.write_text(json.dumps({**(about or {}), "command": asked, "started": started, "exit": code,
+                                  "seconds": round(time.time() - start, 1)}, indent=2) + "\n")
     return code
 
 
@@ -193,8 +226,10 @@ def copy_tree(src: Path, dst: Path):
 
 
 def tail(log: Path, n=40):
-    print("\n".join(log.read_text(errors="replace").splitlines()[-n:]))
-    print(f"\nLog: {log}")
+    print("\n".join(clean(x) for x in log.read_text(errors="replace").splitlines()[-n:]))
+    record = json.loads(log.with_suffix(".json").read_text())
+    print(f"\nExit {record['exit']} after {record['seconds']}s"
+          + ("" if record["started"] else " (the command never started)") + f"\nLog: {log}")
 
 
 def need_command(command):
@@ -208,11 +243,12 @@ def cmd_prep(a):
     hunt, scope = load_scope(a.slug)
     command = need_command(a.command)
     need_container()
+    need_pinned(hunt / "src", scope)
     box, fresh = hunt / "box", hunt / f"box.{uuid.uuid4().hex[:8]}"
     copy_tree(hunt / "src", fresh)
     log = hunt / "evidence" / "prep.log"
     code = in_sandbox(a.image, fresh, command, network=True, log=log, timeout=a.timeout,
-                      header=[f"prep {' '.join(command)}", f"commit {scope['commit']}"])
+                      about={"commit": scope["commit"]})
     tail(log)
     if code:
         shutil.rmtree(fresh)
@@ -244,12 +280,12 @@ def cmd_run(a):
             # Applied inside the sandbox: `box/.git` was writable by untrusted code,
             # so host git must never run there.
             shutil.copyfile(a.patch, extra / "embo.patch")
-            command = ["sh", "-c", 'git apply /embo/embo.patch && exec "$@"', "embo", *command]
         log = hunt / "evidence" / f"{a.name}.log"
         code = in_sandbox(box["image"], work, command, network=False, log=log, timeout=a.timeout,
-                          extra=extra, header=[f"run {' '.join(need_command(a.command))}",
-                                               f"commit {scope['commit']}",
-                                               f"patch {Path(a.patch).name if a.patch else 'none'}"])
+                          extra=extra, about={
+                              "commit": scope["commit"],
+                              "patch": sha256(extra / "embo.patch") if a.patch else None,
+                              "files": {f.name: sha256(f) for f in sorted(extra.iterdir())}})
     tail(log)
     return code
 
@@ -260,6 +296,7 @@ bad() { echo "UNSAFE: $1"; fail=1; }
 [ "$(id -u)" = 0 ] && bad "running as root"
 grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || bad "has Linux capabilities"
 [ "$(tail -n +2 /proc/net/route | wc -l)" -eq 0 ] || bad "has a network route"
+[ -z "$(awk '$10 != "lo"' /proc/net/ipv6_route 2>/dev/null)" ] || bad "has an IPv6 route"
 [ -e /Users ] && bad "can see /Users"
 [ -e /home/host ] && bad "can see the host home"
 (touch /etc/embo-probe) 2>/dev/null && bad "can write to the system"
@@ -281,18 +318,18 @@ def cmd_doctor(a):
         log = Path(tmp) / "doctor.log"
         code = in_sandbox(a.image, work, ["sh", "-c", PROBE], network=False, log=log,
                           timeout=180, extra=extra)
-        print(log.read_text())
+        print(clean(log.read_text().split("\n", 1)[-1]))
     return code
 
 
 # --------------------------------------------------------------------- findings
 
-def code_extract(src: Path, file: str, start: int, end: int):
-    """Quote the real file, so an extract cannot be invented."""
-    path = (src / file).resolve()
-    if not path.is_relative_to(src.resolve()) or not path.is_file():
-        raise EmboError(f"{file} is not a file in the repo")
-    text = path.read_text(errors="replace").splitlines()
+def code_extract(src: Path, commit: str, file: str, start: int, end: int):
+    """Quote the file as committed, so an extract cannot be invented or edited."""
+    try:
+        text = git(["show", f"{commit}:{file}"], src).splitlines()
+    except EmboError:
+        raise EmboError(f"{file} is not a file in the pinned commit")
     if not (1 <= start <= end <= len(text)):
         raise EmboError(f"{file} has {len(text)} lines, so {start}-{end} is out of range")
     return text[start - 1:end]
@@ -302,21 +339,37 @@ def nonempty(value) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def evidence_problems(hunt: Path, scope: dict, name, want_pass: bool, label: str):
-    if not nonempty(name) or Path(name).name != name:
+def evidence_problems(hunt: Path, scope: dict, proof: dict, label: str):
+    name = proof.get(label)
+    if not nonempty(name) or Path(name).name != name or not name.endswith(".log"):
         return [f"proof.{label} must name a log in evidence/"]
     log = hunt / "evidence" / name
+    try:
+        run = json.loads(log.with_suffix(".json").read_text())
+    except (OSError, ValueError):
+        return [f"proof.{label}: evidence/{name} has no completed run record"]
+    code, out = run.get("exit"), []
     if not log.is_file():
-        return [f"proof.{label}: evidence/{name} does not exist"]
-    text = log.read_text(errors="replace")
-    exit_code = re.findall(r"^# exit (\d+) after", text, re.M)
-    out = []
-    if f"# commit {scope['commit']}" not in text.splitlines()[:5]:
+        out.append(f"proof.{label}: evidence/{name} does not exist")
+    if run.get("commit") != scope["commit"]:
         out.append(f"proof.{label}: evidence/{name} is from another commit")
-    if not exit_code:
-        out.append(f"proof.{label}: evidence/{name} has no exit line")
-    elif (exit_code[-1] == "0") != want_pass:
-        out.append(f"proof.{label}: exit {exit_code[-1]}, expected {'0' if want_pass else 'a failure'}")
+    if not run.get("started"):
+        out.append(f"proof.{label}: the command never started, so it shows nothing")
+    if label == "before":
+        if run.get("patch"):
+            out.append("proof.before must run without a patch")
+        if code == 0:
+            out.append("proof.before: exit 0, expected a failure")
+        elif not isinstance(code, int) or code < 0 or code >= 124:
+            out.append(f"proof.before: exit {code} means it crashed, timed out or was not found")
+    else:
+        if code != 0:
+            out.append(f"proof.after: exit {code}, expected 0")
+        patch = proof.get("patch")
+        if not nonempty(patch) or Path(patch).name != patch or not (hunt / "patches" / patch).is_file():
+            out.append("proof.patch must name a file in patches/")
+        elif run.get("patch") != sha256(hunt / "patches" / patch):
+            out.append(f"proof.after: patches/{patch} changed since this run. Run it again")
     return out
 
 
@@ -336,7 +389,7 @@ def finding_problems(hunt: Path, scope: dict, f: dict):
     else:
         for c in code:
             try:
-                code_extract(hunt / "src", c["file"], c["start"], c["end"])
+                code_extract(hunt / "src", scope["commit"], c["file"], c["start"], c["end"])
             except (EmboError, KeyError, TypeError) as e:
                 out.append(f"code: {e}")
     fixes = f.get("fixes")
@@ -350,9 +403,9 @@ def finding_problems(hunt: Path, scope: dict, f: dict):
             out += [f"fix {x.get('name')!r}: cost.{k} is empty" for k in COST_FIELDS if not nonempty(cost.get(k))]
         out += [f"{k} must match a fix name" for k in ("best_fix", "appropriate_fix") if f.get(k) not in names]
     proof = f.get("proof") if isinstance(f.get("proof"), dict) else {}
-    out += evidence_problems(hunt, scope, proof.get("before"), False, "before")
+    out += evidence_problems(hunt, scope, proof, "before")
     if proof.get("after"):
-        out += evidence_problems(hunt, scope, proof["after"], True, "after")
+        out += evidence_problems(hunt, scope, proof, "after")
     want = "private" if f.get("kind") == "security" else None
     if want and f.get("channel") != want:
         out.append("security findings must have channel: private")
@@ -397,7 +450,7 @@ def render(hunt: Path, scope: dict, number: int, f: dict):
          f"report it **{'privately' if f['channel'] == 'private' else 'in public'}**", "",
          "### The code", ""]
     for c in f["code"]:
-        extract = code_extract(src, c["file"], c["start"], c["end"])
+        extract = code_extract(src, scope["commit"], c["file"], c["start"], c["end"])
         where = f"{c['file']}:{c['start']}-{c['end']}"
         m = re.fullmatch(r"(https://github\.com/.+)\.git", scope["source"])
         if m:

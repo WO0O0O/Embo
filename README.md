@@ -56,7 +56,7 @@ The code, the issue, what should happen and who says so, why it matters, a plain
 
 Then every fix worth considering, with its cost in effort, time, space and risk. Embo names the **best** fix and the **appropriate** one. They are usually the same. They differ when the best fix needs a decision that belongs to the maintainer.
 
-`embo check` turns a finding away unless a logged run shows the bug on the pinned commit.
+`embo check` turns a finding away unless its test really started on the pinned commit and failed. If a fix is claimed, the same check needs a passing run of that exact patch.
 
 ## Safety
 
@@ -69,7 +69,7 @@ Then every fix worth considering, with its cost in effort, time, space and risk.
 ## Limits
 
 - Version 0.1. It has been used on one open source project so far. `secure` has not yet been tried on a real app.
-- `embo check` confirms that a proof exists and failed or passed as expected. It cannot tell whether the test was a good one. You still need to read it.
+- `embo check` confirms that a proof exists and failed or passed as expected. It cannot tell whether the test failed for the right reason. You still need to read it.
 - The sandbox works only on Apple silicon Macs for now.
 - A hunt covers part of a codebase, and says which part. No findings does not mean no bugs.
 

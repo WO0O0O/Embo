@@ -14,7 +14,7 @@ Your job here is to kill the candidate. What survives gets reported under a real
 Ask in order. Stop at the first "no".
 
 1. **Can I show it?** Write a small script that uses the public entry point (CLI, API, page) and exits non-zero when the bug happens. Run `embo run SLUG --name NAME-before --with script -- COMMAND`.
-2. **Does the control pass?** Include a nearby input that works today. If both fail, the script or the setup is wrong.
+2. **Does the control pass?** Include a nearby input that works today. If both fail, the script or the setup is wrong. Read the log and confirm it failed for the reason you claim.
 3. **Who says it is wrong?** Point to a doc, spec, type, test or the project's own behaviour elsewhere. "I would have done it differently" is not a source. Fetch the current spec instead of trusting memory.
 4. **Is it deliberate?** Check tests, comments, `git log -S'the line'` and closed issues. When tests and docs disagree, that is a finding. Say which one looks stale.
 5. **Is it new?** Search open and closed issues and PRs with several wordings, including the function name and the error text. Read the diffs of open PRs that touch the same file. Check the default branch still has it.

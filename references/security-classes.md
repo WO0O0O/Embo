@@ -10,7 +10,7 @@ Source-code checks. For each, find the untrusted input, the dangerous use, and t
 - **Server-side requests.** A user-supplied URL fetched by the server. Check redirects, private addresses and DNS changing between the check and the use.
 - **Deserialising and parsing.** Unsafe YAML or pickle, prototype pollution, regexes that hang.
 - **Races.** Check then act on balances, coupons, invites and limits. Send the request many times at once.
-- **Secrets.** In code, git history, logs, error pages, client bundles. Scan with `gitleaks` if it is installed.
+- **Secrets.** In code, git history, logs, error pages, client bundles. Scan with `gitleaks --redact` if it is installed, so values are not printed.
 - **Crypto.** Hand-made schemes, non-constant-time compares, predictable randomness, passwords without a slow hash.
 
 ## Web and SaaS

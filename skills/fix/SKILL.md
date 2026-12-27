@@ -25,7 +25,7 @@ List the real options with their cost in effort, run time, space and risk. Name 
 Save the diff as `patches/NAME.patch`, then use `embo run SLUG --patch ...` to show all of these:
 
 1. The new test fails without the fix (patch holding only the test).
-2. The reproduction script passes with the fix. Name this log `NAME-after`.
+2. The reproduction script passes with the fix. Name this log `NAME-after`. If the patch changes, run it again.
 3. Full suite, lint, format, type check and build match the baseline.
 
 Run independent parts at the same time. Each run gets its own copy, so they cannot disturb each other.
@@ -35,6 +35,8 @@ Run independent parts at the same time. Each run gets its own copy, so they cann
 Write `drafts/NAME.md`: branch name, commit message, PR title and body. Follow the project's template and commit rules. Body: the problem, how to reproduce it, the cause, the fix, what was tested. Keep it short, in the user's voice, and claim only what a log shows.
 
 - If the project asks for AI use to be disclosed, disclose it. If it bans AI-written work, stop and tell the user.
+- State side effects on people who do not have the bug, and any test that failed, even if it also fails without the change.
+- Say which drafts conflict with each other, and the order to send them.
 - Warn about anything that blocks a merge, such as commit signing or an open PR touching the same lines.
 - For security in someone else's project, draft a private report, not a PR.
 - Add "Be ready to answer": the three questions a reviewer is likely to ask, with answers, so the user can defend the change.

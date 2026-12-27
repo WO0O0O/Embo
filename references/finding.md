@@ -29,12 +29,12 @@ One JSON file per finding in `findings/`. `embo check` refuses any that are inco
   "best_fix": "name of a fix above",
   "appropriate_fix": "name of a fix above",
   "why_this_fix": "Why, and why they differ if they do",
-  "proof": { "before": "x-before.log", "after": "x-after.log" },
+  "proof": { "before": "x-before.log", "after": "x-after.log", "patch": "x.patch" },
   "duplicates_checked": ["What was searched, and the nearest match"]
 }
 ```
 
-`proof.before` must be a run that fails and `proof.after` one that passes, both on the pinned commit. Leave `after` out until a fix is tested.
+`proof.before` must be a run that fails and `proof.after` one that passes, both on the pinned commit. Leave `after` and `patch` out until a fix is tested. `patch` names a file in `patches/`, and editing it means running it again. Exit codes from 124 up mean a crash or timeout, so they are not proof.
 
 ## Severity
 

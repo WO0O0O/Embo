@@ -10,6 +10,8 @@ loader.exec_module(embo)
 
 FAKE_CONTAINER = """#!/bin/sh
 echo "$@" >> "$FAKE_LOG"
+[ -n "$FAKE_DOWN" ] || echo "$@" | grep -o 'embo-started-[0-9a-f]*' | head -1
+[ -z "$FAKE_PRINT" ] || printf "$FAKE_PRINT"
 exit "${FAKE_EXIT:-0}"
 """
 
@@ -54,14 +56,16 @@ class Base(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
     def finding(self, **change):
-        commit = json.loads((self.hunt / "scope.json").read_text())["commit"]
-        for name, code in (("before", 1), ("after", 0)):
-            (self.hunt / "evidence" / f"{name}.log").write_text(f"# run x\n# commit {commit}\n\n# exit {code} after 1.0s\n")
+        self.prep()
+        (self.hunt / "patches" / "p.patch").write_text("diff")
+        with mock.patch.dict(os.environ, {"FAKE_EXIT": "1"}):
+            self.embo("run", "my-app", "--name", "before", "--", "sh", "-c", "a\nb\nc\nd\ne\nf")
+        self.embo("run", "my-app", "--name", "after", "--patch", str(self.hunt / "patches" / "p.patch"), "--", "x")
         f = {k: "text" for k in embo.TEXT_FIELDS}
         f.update(kind="bug", severity="low", channel="public", use_cases=["u"], steps=["s"],
                  duplicates_checked=["d"], code=[{"file": "a.py", "start": 1, "end": 2}],
                  fixes=[{"name": "A", "what": "w | pipe", "cost": dict.fromkeys(embo.COST_FIELDS, "none")}],
-                 best_fix="A", appropriate_fix="A", proof={"before": "before.log", "after": "after.log"})
+                 best_fix="A", appropriate_fix="A", proof={"before": "before.log", "after": "after.log", "patch": "p.patch"})
         f.update(change)
         (self.hunt / "findings" / "f.json").write_text(json.dumps(f))
         return self.embo("check", "my-app")
@@ -86,6 +90,35 @@ class Targets(Base):
         self.assertIn("1 test files", out)
 
 
+class HostileRepo(Base):
+    def test_scoping_never_runs_the_folders_git_filters(self):
+        ran = self.tmp / "ran"
+        (self.repo / ".gitattributes").write_text("*.py filter=evil\n")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-qm", "attrs")
+        for kind in ("clean", "smudge"):
+            self.git("config", f"filter.evil.{kind}", f"touch '{ran}'; cat")
+        self.git("config", "core.fsmonitor", f"touch '{ran}'")
+        (self.repo / "a.py").write_text("changed\n")
+        with mock.patch.dict(os.environ, {"EMBO_HOME": str(self.tmp / "h2")}):
+            self.assertEqual(self.embo("scope", str(self.repo))[0], 0)
+        self.assertFalse(ran.exists())
+
+    def test_links_out_of_the_repo_are_not_offered_as_rules(self):
+        secret = self.tmp / "secret"
+        secret.write_text("host secret")
+        (self.repo / "CONTRIBUTING.md").symlink_to(secret)
+        self.git("add", ".")
+        self.git("commit", "-qm", "link")
+        with mock.patch.dict(os.environ, {"EMBO_HOME": str(self.tmp / "h2")}):
+            out = self.embo("scope", str(self.repo))[1]
+        self.assertIn('"rules": []', out)
+        self.assertIn("Do not open them:\n  CONTRIBUTING.md", out)
+
+    def test_control_codes_are_removed(self):
+        self.assertEqual(embo.clean("a\x1b[31mb\x1b]0;x\x07c"), "ab]0;xc")
+
+
 class Sandbox(Base):
     def test_run_is_offline_and_locked_down(self):
         self.prep()
@@ -103,9 +136,8 @@ class Sandbox(Base):
         self.prep()
         with mock.patch.dict(os.environ, {"FAKE_EXIT": "7"}):
             self.assertEqual(self.embo("run", "my-app", "--name", "x", "--", "false")[0], 7)
-        log = (self.hunt / "evidence" / "x.log").read_text()
-        self.assertIn("# exit 7 after", log)
-        self.assertIn("# commit ", log)
+        run = json.loads((self.hunt / "evidence" / "x.json").read_text())
+        self.assertEqual((run["exit"], run["started"], run["command"]), (7, True, ["false"]))
 
     def test_failed_prep_leaves_no_sandbox(self):
         with mock.patch.dict(os.environ, {"FAKE_EXIT": "1"}):
@@ -140,7 +172,8 @@ class Findings(Base):
             "no proof": dict(proof={}),
             "missing log": dict(proof={"before": "nope.log"}),
             "before run passed": dict(proof={"before": "after.log"}),
-            "after run failed": dict(proof={"before": "before.log", "after": "before.log"}),
+            "after run failed": dict(proof={"before": "before.log", "after": "before.log", "patch": "p.patch"}),
+            "no patch named": dict(proof={"before": "before.log", "after": "after.log"}),
             "log outside evidence": dict(proof={"before": "../scope.json"}),
             "lines out of range": dict(code=[{"file": "a.py", "start": 1, "end": 99}]),
             "file outside repo": dict(code=[{"file": "../scope.json", "start": 1, "end": 1}]),
@@ -154,11 +187,44 @@ class Findings(Base):
             with self.subTest(name):
                 self.assertEqual(self.finding(**change)[0], 1)
 
+    def rerun_before(self, **env):
+        with mock.patch.dict(os.environ, env):
+            self.embo("run", "my-app", "--name", "before", "--", "x")
+        return self.embo("check", "my-app")
+
+    def test_only_a_real_failure_counts_as_proof(self):
+        self.finding()
+        self.assertEqual(self.rerun_before(FAKE_EXIT="1")[0], 0)
+        self.assertIn("never started", self.rerun_before(FAKE_EXIT="1", FAKE_DOWN="1")[1])
+        for code in ("124", "125", "126", "127", "137"):
+            self.assertIn(f"exit {code}", self.rerun_before(FAKE_EXIT=code)[1])
+
+    def test_printed_text_cannot_fake_a_verdict(self):
+        self.finding()
+        self.assertIn("exit 0", self.rerun_before(FAKE_EXIT="0", FAKE_PRINT="# exit 1 after 1.0s\\n")[1])
+
+    def test_unfinished_run_is_not_proof(self):
+        self.finding()
+        (self.hunt / "evidence" / "before.json").unlink()
+        self.assertIn("no completed run record", self.embo("check", "my-app")[1])
+
+    def test_patch_edited_after_its_run_is_rejected(self):
+        self.finding()
+        (self.hunt / "patches" / "p.patch").write_text("edited")
+        self.assertIn("changed since this run", self.embo("check", "my-app")[1])
+
     def test_rejects_evidence_from_another_commit(self):
         self.finding()
-        log = self.hunt / "evidence" / "before.log"
-        log.write_text("# run x\n# commit 0000\n\n# exit 1 after 1.0s\n")
-        self.assertEqual(self.embo("check", "my-app")[0], 1)
+        record = self.hunt / "evidence" / "before.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "commit": "0000"}))
+        self.assertIn("another commit", self.embo("check", "my-app")[1])
+
+    def test_report_quotes_the_commit_not_an_edited_src(self):
+        self.finding()
+        (self.hunt / "src" / "a.py").write_text("EDITED\nx\n")
+        self.embo("report", "my-app")
+        self.assertNotIn("EDITED", (self.hunt / "REPORT.md").read_text())
+        self.assertEqual(self.embo("prep", "my-app", "--image", "img", "--", "true")[0], 2)
 
     def test_unproven_finding_is_held_back(self):
         self.finding(proof={}, title="Secret guess")
