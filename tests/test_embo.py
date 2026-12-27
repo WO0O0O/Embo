@@ -203,6 +203,13 @@ class Findings(Base):
         self.finding()
         self.assertIn("exit 0", self.rerun_before(FAKE_EXIT="0", FAKE_PRINT="# exit 1 after 1.0s\\n")[1])
 
+    def test_prep_log_and_hidden_patch_are_not_proof(self):
+        self.finding(proof={"before": "prep.log"})
+        self.assertIn("only an offline", self.embo("check", "my-app")[1])
+        hidden = self.tmp / "embo.patch"
+        hidden.write_text("diff")
+        self.assertEqual(self.embo("run", "my-app", "--name", "x", "--with", str(hidden), "--", "x")[0], 2)
+
     def test_unfinished_run_is_not_proof(self):
         self.finding()
         (self.hunt / "evidence" / "before.json").unlink()

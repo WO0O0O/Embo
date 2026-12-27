@@ -214,7 +214,7 @@ def in_sandbox(image, workdir, command, *, network, log: Path, timeout, extra=No
             subprocess.run(["container", "kill", name], capture_output=True)
             code = 124 if isinstance(stop, subprocess.TimeoutExpired) else 130
     started = marker in log.read_text(errors="replace").splitlines()
-    record.write_text(json.dumps({**(about or {}), "command": asked, "started": started, "exit": code,
+    record.write_text(json.dumps({**(about or {}), "network": network, "command": asked, "started": started, "exit": code,
                                   "seconds": round(time.time() - start, 1)}, indent=2) + "\n")
     return code
 
@@ -274,6 +274,8 @@ def cmd_run(a):
         work, extra = Path(tmp) / "work", Path(tmp) / "extra"
         copy_tree(hunt / "box", work)
         extra.mkdir()
+        if "embo.patch" in (Path(f).name for f in a.with_file):
+            raise EmboError("Use --patch to apply a patch")
         for f in a.with_file:
             shutil.copyfile(f, extra / Path(f).name)
         if a.patch:
@@ -353,6 +355,8 @@ def evidence_problems(hunt: Path, scope: dict, proof: dict, label: str):
         out.append(f"proof.{label}: evidence/{name} does not exist")
     if run.get("commit") != scope["commit"]:
         out.append(f"proof.{label}: evidence/{name} is from another commit")
+    if run.get("network") is not False:
+        out.append(f"proof.{label}: only an offline `embo run` counts as proof")
     if not run.get("started"):
         out.append(f"proof.{label}: the command never started, so it shows nothing")
     if label == "before":

@@ -70,6 +70,7 @@ Then every fix worth considering, with its cost in effort, time, space and risk.
 
 - Version 0.1. It has been used on one open source project so far. `secure` has not yet been tried on a real app.
 - `embo check` confirms that a proof exists and failed or passed as expected. It cannot tell whether the test failed for the right reason. You still need to read it.
+- The sandbox is built from the pinned commit, but a project's install step can change files in it before the tests run.
 - The sandbox works only on Apple silicon Macs for now.
 - A hunt covers part of a codebase, and says which part. No findings does not mean no bugs.
 
