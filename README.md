@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/hero.svg" width="100%" alt="Embo. Hunt bugs. Bring proof. A wanted poster of a beetle, stamped proven."></p>
+<p align="center"><img src="assets/hero.svg" width="100%" alt="Embo. Hunt bugs. Bring proof. A wanted poster of a beetle in a wide steel hat, stamped proven."></p>
 
 Embo is a set of [Claude Code](https://code.claude.com/docs) skills for finding bugs in open source projects and security holes in your own apps.
 
