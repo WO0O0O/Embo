@@ -30,13 +30,13 @@ Scout vercel-labs/skills, then hunt for bugs I could fix.
 
 ## The hunt
 
-| Skill | What it does | What you get |
-|---|---|---|
-| `/embo:scout` | Learns the repo, its rules and its promises | `GUIDE.md`, with questions to test yourself |
-| `/embo:hunt` | Looks for bugs and improvements | Candidates |
-| `/embo:secure` | Reviews your own app's code for security holes | Private findings |
-| `/embo:prove` | Asks seven questions and drops anything that fails one | Evidence logs, and `DROPPED.md` |
-| `/embo:fix` | Writes the fix and a test, then checks both | A patch and a draft PR |
+| Skill | What it does |
+|---|---|
+| `/embo:scout` | Learns the repo, its rules and its promises. Writes `GUIDE.md`, with questions to test yourself |
+| `/embo:hunt` | Looks for bugs and improvements |
+| `/embo:secure` | Reviews your own app's code for security holes, and keeps them private |
+| `/embo:prove` | Asks seven questions and drops anything that fails one |
+| `/embo:fix` | Writes a fix and a test, checks both, and drafts the pull request |
 
 Claude does the judging. A small Python program, [`bin/embo`](bin/embo), does what should not be left to judgement:
 
