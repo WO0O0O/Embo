@@ -1,8 +1,10 @@
 """Draws the README picture and the icon. Standard library only: python3 assets/make.py"""
 from pathlib import Path
 
-INK, PAPER, SHADE, TEAL, RED = "#1D2B2A", "#F3E7CB", "#D9C79E", "#2F6F68", "#C4402F"
-STEEL, SHINE = "#8C9A98", "#C3CDC9"
+# Olive skin, orange eyes, brown leather and a worn metal hat.
+INK, PAPER, SHADE, RED = "#231B14", "#F1E3C4", "#D3BB8C", "#C2502B"
+LEATHER, EARTH, OLIVE, EYE = "#5A3F2A", "#46301F", "#7F9450", "#F39A2B"
+STEEL, SHINE = "#8D7A63", "#C9B596"
 SANS = "font-family=\"'Avenir Next',Futura,'Trebuchet MS',sans-serif\" font-weight=\"800\""
 MONO = "font-family=\"ui-monospace,Menlo,Consolas,monospace\""
 
@@ -27,13 +29,13 @@ legs = "".join(f'<path d="M{x1} {y}q{dx} {dy} {dx * 1.5:g} {dy * 3:g}" fill="non
                f'stroke-width="7" stroke-linecap="round"/>'
                for y, dy in ((104, -8), (126, 2), (148, 10)) for x1, dx in ((62, -20), (138, 20)))
 bug = (f'<g class="bug">{legs}'
-       f'<ellipse cx="100" cy="128" rx="42" ry="50" fill="{TEAL}" stroke="{INK}" stroke-width="7"/>'
+       f'<ellipse cx="100" cy="128" rx="42" ry="50" fill="{OLIVE}" stroke="{INK}" stroke-width="7"/>'
        f'<path d="M100 98v78" stroke="{INK}" stroke-width="6"/><path d="M62 104a42 50 0 0 1 76 0Z" fill="{INK}"/>'
-       f'<circle cx="85" cy="96" r="6.5" fill="{PAPER}"/><circle cx="115" cy="96" r="6.5" fill="{PAPER}"/>'
+       f'<circle cx="85" cy="96" r="7" fill="{EYE}"/><circle cx="115" cy="96" r="7" fill="{EYE}"/>'
        f'<circle cx="80" cy="134" r="7" fill="{INK}"/><circle cx="120" cy="134" r="7" fill="{INK}"/>{hat(100, 74, 0.8)}</g>')
 stamp = (f'<g class="stamp"><rect x="0" y="0" width="190" height="62" rx="8" fill="{PAPER}" stroke="{RED}" stroke-width="7"/>'
          + t(95, 44, "PROVEN", 38, RED, extra='text-anchor="middle"') + "</g>")
-poster = (f'<g transform="translate(742 44) rotate(3)"><rect x="10" y="12" width="300" height="392" fill="#122A28"/>'
+poster = (f'<g transform="translate(742 44) rotate(3)"><rect x="10" y="12" width="300" height="392" fill="#2C1D12"/>'
           f'<rect width="300" height="392" fill="{PAPER}"/><rect x="14" y="14" width="272" height="364" fill="none" stroke="{SHADE}" stroke-width="4"/>'
           + t(150, 72, "WANTED", 52, INK, extra='text-anchor="middle"')
           + f'<rect x="40" y="92" width="220" height="196" fill="{SHADE}"/><g transform="translate(50 82)">{bug}</g>'
@@ -47,8 +49,8 @@ css = ("@keyframes w{0%,100%{transform:rotate(-3deg)}50%{transform:rotate(3deg)}
        "@media (prefers-reduced-motion:reduce){.bug,.stamp{animation:none}}")
 label = "Embo. Hunt bugs. Bring proof. A wanted poster of a beetle in a wide steel hat, stamped proven."
 svg = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1100 480" role="img" aria-label="{label}"><style>{css}</style>'
-       f'<rect width="1100" height="480" rx="24" fill="{TEAL}"/><path d="M0 400q275-70 550-20t550-30v106a24 24 0 0 1-24 24H24a24 24 0 0 1-24-24Z" fill="#275E58"/>'
-       + hat(124, 112, 0.58) + t(200, 118, "embo", 48, SHADE) + t(60, 218, "Hunt bugs.", 92, PAPER) + t(60, 316, "Bring proof.", 92, PAPER)
+       f'<rect width="1100" height="480" rx="24" fill="{LEATHER}"/><path d="M0 400q275-70 550-20t550-30v106a24 24 0 0 1-24 24H24a24 24 0 0 1-24-24Z" fill="{EARTH}"/>'
+       + hat(124, 112, 0.58) + t(200, 118, "embo", 48, EYE) + t(60, 218, "Hunt bugs.", 92, PAPER) + t(60, 316, "Bring proof.", 92, PAPER)
        + t(64, 384, "Learn the repo. Run the bug. Draft the fix.", 27, PAPER, SANS.replace("800", "600")) + poster + "</svg>\n")
 Path(__file__).with_name("hero.svg").write_text(svg)
 icon = (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="Embo: a beetle in a wide steel hat">'
