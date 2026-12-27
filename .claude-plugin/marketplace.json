@@ -1,0 +1,15 @@
+{
+  "name": "embo",
+  "description": "Embo: find, prove and fix bugs in a repo you can then explain.",
+  "owner": {
+    "name": "WO0O0O",
+    "url": "https://github.com/WO0O0O"
+  },
+  "plugins": [
+    {
+      "name": "embo",
+      "source": "./",
+      "description": "Find, prove and fix bugs in a repo you can then explain."
+    }
+  ]
+}

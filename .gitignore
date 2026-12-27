@@ -1,0 +1,7 @@
+__pycache__/
+.DS_Store
+# Hunt output can hold unreported vulnerabilities. It lives in ~/embo-hunts, never here.
+embo-hunts/
+findings/
+evidence/
+REPORT.md

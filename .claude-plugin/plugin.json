@@ -1,0 +1,9 @@
+{
+  "name": "embo",
+  "description": "Hunts bugs in open source repos and security holes in your own apps. Understands the repo first, proves every finding in a sealed sandbox, and drafts the fix for you to review.",
+  "version": "0.1.0",
+  "author": { "name": "WO0O0O", "url": "https://github.com/WO0O0O" },
+  "homepage": "https://github.com/WO0O0O/Embo",
+  "repository": "https://github.com/WO0O0O/Embo",
+  "license": "MIT"
+}

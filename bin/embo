@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Embo: the deterministic half of the hunt. Standard library only.
+
+Claude decides what looks wrong. This file handles what must not be left to
+judgement: pinning the commit, running strangers' code in a sandbox, quoting
+code from the real file, and refusing findings that have no proof.
+"""
+import argparse, json, os, re, shutil, subprocess, sys, tempfile, time, uuid
+from collections import Counter
+from pathlib import Path
+
+MODES = ("oss", "own")
+KINDS = ("bug", "improvement", "security")
+SEVERITIES = ("critical", "high", "medium", "low")
+TEXT_FIELDS = ("title", "class", "issue", "expected", "so_what", "meaning",
+               "best_fix", "appropriate_fix", "why_this_fix")
+COST_FIELDS = ("effort", "time", "space", "risk")
+RULE_FILES = ("CONTRIBUTING.md", ".github/CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md",
+              "SECURITY.md", ".github/SECURITY.md", "CODE_OF_CONDUCT.md",
+              ".github/PULL_REQUEST_TEMPLATE.md", ".github/pull_request_template.md")
+SKIP_DIRS = {".git", "node_modules", "dist", "build", "vendor", ".venv", "target", "__pycache__"}
+
+
+class EmboError(Exception):
+    pass
+
+
+def home() -> Path:
+    return Path(os.environ.get("EMBO_HOME") or Path.home() / "embo-hunts").expanduser()
+
+
+def hunt_dir(slug: str) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", slug):
+        raise EmboError(f"Bad hunt name: {slug!r}")
+    return home() / slug
+
+
+def git(args, cwd=None, timeout=300) -> str:
+    """Host git, only ever on `src`, which sandboxed code never touches."""
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"}
+    cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+           "-c", "protocol.ext.allow=never", *args]
+    done = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
+                          errors="replace", timeout=timeout)
+    if done.returncode:
+        raise EmboError(f"git {args[0]} failed: {done.stderr.strip()[-600:]}")
+    return done.stdout
+
+
+def parse_target(target: str):
+    """Return (slug, clone source). Accepts owner/repo, a GitHub URL or a local folder."""
+    m = re.fullmatch(r"(?:https://github\.com/)?([A-Za-z0-9-]+)/([A-Za-z0-9._-]+?)(?:\.git)?/?", target)
+    if m and m[2] not in (".", "..") and not Path(target).exists():
+        return f"{m[1]}__{m[2]}", f"https://github.com/{m[1]}/{m[2]}.git"
+    path = Path(target).expanduser()
+    if (path / ".git").exists():  # before resolve(), which would accept "missing/.."
+        path = path.resolve()
+        return re.sub(r"[^A-Za-z0-9._-]+", "-", path.name).lstrip("-._") or "local", str(path)
+    raise EmboError("Target must be owner/repo, https://github.com/owner/repo or a local git folder")
+
+
+def load_scope(slug: str):
+    hunt = hunt_dir(slug)
+    try:
+        return hunt, json.loads((hunt / "scope.json").read_text())
+    except FileNotFoundError:
+        raise EmboError(f"No hunt called {slug}. Run: embo scope <target>")
+
+
+# ---------------------------------------------------------------- scope and map
+
+def cmd_scope(a):
+    slug, source = parse_target(a.target)
+    hunt = hunt_dir(slug)
+    src = hunt / "src"
+    if src.exists():
+        have = git(["remote", "get-url", "origin"], src).strip()
+        if have != source:
+            raise EmboError(f"{src} already holds {have}. Use another EMBO_HOME.")
+    else:
+        hunt.mkdir(parents=True, exist_ok=True)
+        remote = source.startswith("https://")
+        git(["clone", "--quiet", *(["--depth", "500"] if remote else ["--no-hardlinks"]),
+             "--", source, str(src)])
+    scope = {
+        "slug": slug, "source": source, "mode": a.mode,
+        "commit": git(["rev-parse", "HEAD"], src).strip(),
+        "commit_date": git(["log", "-1", "--format=%cs"], src).strip(),
+        "scoped_at": time.strftime("%Y-%m-%d"),
+        "rules": [f for f in RULE_FILES if (src / f).is_file()],
+    }
+    (hunt / "scope.json").write_text(json.dumps(scope, indent=2) + "\n")
+    for d in ("findings", "evidence"):
+        (hunt / d).mkdir(exist_ok=True)
+    if not source.startswith("https://") and git(["status", "--porcelain"], source).strip():
+        print("NOTE: the folder has uncommitted changes. Embo reads the last commit only.")
+    print(json.dumps(scope, indent=2))
+    print(f"\nHunt folder: {hunt}")
+
+
+def tracked_files(src: Path):
+    for name in git(["ls-files", "-z"], src).split("\0"):
+        if name and not SKIP_DIRS.intersection(Path(name).parts[:-1]):
+            p = src / name
+            if p.is_file() and not p.is_symlink():
+                yield name, p
+
+
+def cmd_map(a):
+    hunt, scope = load_scope(a.slug)
+    src = hunt / "src"
+    lines, by_ext, tests, todos = {}, Counter(), 0, []
+    for name, p in tracked_files(src):
+        if p.stat().st_size > 1_000_000:
+            continue
+        raw = p.read_bytes()
+        if b"\0" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", "replace").splitlines()
+        lines[name] = len(text)
+        by_ext[p.suffix or p.name] += len(text)
+        tests += bool(re.search(r"(^|[/._-])(tests?|spec|e2e)([/._-]|$)", name, re.I))
+        todos += [f"{name}:{i}: {t.strip()[:140]}" for i, t in enumerate(text, 1)
+                  if re.search(r"\b(TODO|FIXME|HACK|XXX)\b", t)]
+    log = git(["log", "--no-merges", "--format=%x01%s", "--name-only"], src)
+    churn, fixes = Counter(), Counter()
+    for block in log.split("\x01")[1:]:
+        subject, *names = [x for x in block.splitlines() if x.strip()] or [""]
+        for n in names:
+            if n in lines:
+                churn[n] += 1
+                fixes[n] += bool(re.match(r"(fix|bug|hotfix|revert)\b", subject, re.I))
+    out = [f"# Map of {scope['slug']}", "",
+           f"Commit `{scope['commit'][:12]}` ({scope['commit_date']}), mode `{scope['mode']}`. "
+           f"{len(lines)} text files, {sum(lines.values()):,} lines, {tests} test files.", "",
+           "Rules to read first: " + (", ".join(f"`{r}`" for r in scope["rules"]) or "none found"), "",
+           "## Languages (lines)", ""]
+    out += [f"- `{e}` {n:,}" for e, n in by_ext.most_common(10)]
+    out += ["", "## Hot files", "", "Changed often, and often to fix something. Read these first.", "",
+            "| File | Lines | Changes | Fixes |", "|---|---|---|---|"]
+    hot = sorted(churn, key=lambda n: (fixes[n], churn[n]), reverse=True)[:25]
+    out += [f"| `{n}` | {lines[n]} | {churn[n]} | {fixes[n]} |" for n in hot]
+    out += ["", f"## TODO markers ({len(todos)})", "", *[f"- {t}" for t in todos[:30]], ""]
+    (hunt / "MAP.md").write_text("\n".join(out))
+    print("\n".join(out[:60]))
+    print(f"\nWritten: {hunt / 'MAP.md'}")
+
+
+# ---------------------------------------------------------------------- sandbox
+
+def container_argv(name, image, workdir: Path, command, *, network: bool, extra: Path = None,
+                   memory="3G", cpus="3"):
+    argv = ["container", "run", "--rm", "--name", name, "--progress", "none",
+            "--cap-drop", "ALL", "--read-only", "--tmpfs", "/tmp", "-u", "1000:1000",
+            "-m", memory, "-c", cpus, "-e", "HOME=/work/.embo-home",
+            "-v", f"{workdir}:/work", "-w", "/work"]
+    if not network:
+        argv += ["--network", "none"]
+    if extra:
+        argv += ["-v", f"{extra}:/embo:ro"]
+    return [*argv, image, "sh", "-c", 'mkdir -p "$HOME"; exec "$@"', "embo", *command]
+
+
+def need_container():
+    if not shutil.which("container"):
+        raise EmboError("Apple's `container` tool is missing, so nothing was run. Embo never falls "
+                        "back to running a repo's code directly.\n"
+                        "Install: brew install container && container system start")
+
+
+def in_sandbox(image, workdir, command, *, network, log: Path, timeout, extra=None, header=()):
+    need_container()
+    name = f"embo-{uuid.uuid4().hex[:12]}"
+    argv = container_argv(name, image, workdir, command, network=network, extra=extra)
+    start = time.time()
+    with log.open("w") as fh:
+        fh.write("".join(f"# {h}\n" for h in header))
+        fh.flush()
+        try:
+            code = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=fh,
+                                  stderr=subprocess.STDOUT, timeout=timeout).returncode
+        except (subprocess.TimeoutExpired, KeyboardInterrupt) as stop:
+            subprocess.run(["container", "kill", name], capture_output=True)
+            code = 124 if isinstance(stop, subprocess.TimeoutExpired) else 130
+        fh.write(f"\n# exit {code} after {time.time() - start:.1f}s\n")
+    return code
+
+
+def copy_tree(src: Path, dst: Path):
+    """Copy without following links. Uses instant copy-on-write clones on macOS."""
+    flags = ["-Rc"] if sys.platform == "darwin" else ["-a"]
+    subprocess.run(["cp", *flags, str(src), str(dst)], check=True)
+
+
+def tail(log: Path, n=40):
+    print("\n".join(log.read_text(errors="replace").splitlines()[-n:]))
+    print(f"\nLog: {log}")
+
+
+def need_command(command):
+    if not command:
+        raise EmboError("Give the command after --")
+    return command
+
+
+def cmd_prep(a):
+    """Install dependencies once, with internet, into `box` (a copy, never `src`)."""
+    hunt, scope = load_scope(a.slug)
+    command = need_command(a.command)
+    need_container()
+    box, fresh = hunt / "box", hunt / f"box.{uuid.uuid4().hex[:8]}"
+    copy_tree(hunt / "src", fresh)
+    log = hunt / "evidence" / "prep.log"
+    code = in_sandbox(a.image, fresh, command, network=True, log=log, timeout=a.timeout,
+                      header=[f"prep {' '.join(command)}", f"commit {scope['commit']}"])
+    tail(log)
+    if code:
+        shutil.rmtree(fresh)
+        raise EmboError(f"Prep failed with exit {code}")
+    if box.exists():
+        shutil.rmtree(box)
+    fresh.rename(box)
+    (hunt / "box.json").write_text(json.dumps({"image": a.image, "commit": scope["commit"]}))
+
+
+def cmd_run(a):
+    """Run a command offline in a throwaway copy of `box`, and keep the log as evidence."""
+    hunt, scope = load_scope(a.slug)
+    command = need_command(a.command)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", a.name):
+        raise EmboError("--name may use letters, digits, dot, dash and underscore")
+    if not (hunt / "box.json").exists():
+        raise EmboError("No sandbox yet. Run: embo prep")
+    box = json.loads((hunt / "box.json").read_text())
+    if box["commit"] != scope["commit"]:
+        raise EmboError("The sandbox was built from another commit. Run embo prep again.")
+    with tempfile.TemporaryDirectory(prefix="run-", dir=hunt) as tmp:
+        work, extra = Path(tmp) / "work", Path(tmp) / "extra"
+        copy_tree(hunt / "box", work)
+        extra.mkdir()
+        for f in a.with_file:
+            shutil.copyfile(f, extra / Path(f).name)
+        if a.patch:
+            # Applied inside the sandbox: `box/.git` was writable by untrusted code,
+            # so host git must never run there.
+            shutil.copyfile(a.patch, extra / "embo.patch")
+            command = ["sh", "-c", 'git apply /embo/embo.patch && exec "$@"', "embo", *command]
+        log = hunt / "evidence" / f"{a.name}.log"
+        code = in_sandbox(box["image"], work, command, network=False, log=log, timeout=a.timeout,
+                          extra=extra, header=[f"run {' '.join(need_command(a.command))}",
+                                               f"commit {scope['commit']}",
+                                               f"patch {Path(a.patch).name if a.patch else 'none'}"])
+    tail(log)
+    return code
+
+
+PROBE = r"""
+fail=0
+bad() { echo "UNSAFE: $1"; fail=1; }
+[ "$(id -u)" = 0 ] && bad "running as root"
+grep -q '^CapEff:[[:space:]]*0*$' /proc/self/status || bad "has Linux capabilities"
+[ "$(tail -n +2 /proc/net/route | wc -l)" -eq 0 ] || bad "has a network route"
+[ -e /Users ] && bad "can see /Users"
+[ -e /home/host ] && bad "can see the host home"
+(touch /etc/embo-probe) 2>/dev/null && bad "can write to the system"
+(touch /embo/embo-probe) 2>/dev/null && bad "can write to the read-only mount"
+[ -n "$EMBO_CANARY" ] && bad "inherits host environment variables"
+touch /work/ok || bad "cannot write to its own work folder"
+[ $fail = 0 ] && echo "SAFE: offline, unprivileged, no host files, no host environment"
+exit $fail
+"""
+
+
+def cmd_doctor(a):
+    """Prove the sandbox isolates before trusting it."""
+    need_container()
+    os.environ["EMBO_CANARY"] = "leak"
+    with tempfile.TemporaryDirectory(prefix="embo-doctor-") as tmp:
+        work, extra = Path(tmp) / "work", Path(tmp) / "extra"
+        work.mkdir(), extra.mkdir()
+        log = Path(tmp) / "doctor.log"
+        code = in_sandbox(a.image, work, ["sh", "-c", PROBE], network=False, log=log,
+                          timeout=180, extra=extra)
+        print(log.read_text())
+    return code
+
+
+# --------------------------------------------------------------------- findings
+
+def code_extract(src: Path, file: str, start: int, end: int):
+    """Quote the real file, so an extract cannot be invented."""
+    path = (src / file).resolve()
+    if not path.is_relative_to(src.resolve()) or not path.is_file():
+        raise EmboError(f"{file} is not a file in the repo")
+    text = path.read_text(errors="replace").splitlines()
+    if not (1 <= start <= end <= len(text)):
+        raise EmboError(f"{file} has {len(text)} lines, so {start}-{end} is out of range")
+    return text[start - 1:end]
+
+
+def nonempty(value) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def evidence_problems(hunt: Path, scope: dict, name, want_pass: bool, label: str):
+    if not nonempty(name) or Path(name).name != name:
+        return [f"proof.{label} must name a log in evidence/"]
+    log = hunt / "evidence" / name
+    if not log.is_file():
+        return [f"proof.{label}: evidence/{name} does not exist"]
+    text = log.read_text(errors="replace")
+    exit_code = re.findall(r"^# exit (\d+) after", text, re.M)
+    out = []
+    if f"# commit {scope['commit']}" not in text.splitlines()[:5]:
+        out.append(f"proof.{label}: evidence/{name} is from another commit")
+    if not exit_code:
+        out.append(f"proof.{label}: evidence/{name} has no exit line")
+    elif (exit_code[-1] == "0") != want_pass:
+        out.append(f"proof.{label}: exit {exit_code[-1]}, expected {'0' if want_pass else 'a failure'}")
+    return out
+
+
+def finding_problems(hunt: Path, scope: dict, f: dict):
+    out = [f"{k} is empty" for k in TEXT_FIELDS if not nonempty(f.get(k))]
+    if f.get("kind") not in KINDS:
+        out.append(f"kind must be one of {', '.join(KINDS)}")
+    if f.get("severity") not in SEVERITIES:
+        out.append(f"severity must be one of {', '.join(SEVERITIES)}")
+    for k in ("use_cases", "steps", "duplicates_checked"):
+        v = f.get(k)
+        if not (isinstance(v, list) and v and all(nonempty(x) for x in v)):
+            out.append(f"{k} needs at least one entry")
+    code = f.get("code")
+    if not (isinstance(code, list) and code):
+        out.append("code needs at least one {file, start, end}")
+    else:
+        for c in code:
+            try:
+                code_extract(hunt / "src", c["file"], c["start"], c["end"])
+            except (EmboError, KeyError, TypeError) as e:
+                out.append(f"code: {e}")
+    fixes = f.get("fixes")
+    if not (isinstance(fixes, list) and fixes and all(isinstance(x, dict) for x in fixes)):
+        out.append("fixes needs at least one option")
+    else:
+        names = [x.get("name") for x in fixes]
+        for x in fixes:
+            cost = x.get("cost") if isinstance(x.get("cost"), dict) else {}
+            out += [f"fix {x.get('name')!r}: {k} is empty" for k in ("name", "what") if not nonempty(x.get(k))]
+            out += [f"fix {x.get('name')!r}: cost.{k} is empty" for k in COST_FIELDS if not nonempty(cost.get(k))]
+        out += [f"{k} must match a fix name" for k in ("best_fix", "appropriate_fix") if f.get(k) not in names]
+    proof = f.get("proof") if isinstance(f.get("proof"), dict) else {}
+    out += evidence_problems(hunt, scope, proof.get("before"), False, "before")
+    if proof.get("after"):
+        out += evidence_problems(hunt, scope, proof["after"], True, "after")
+    want = "private" if f.get("kind") == "security" else None
+    if want and f.get("channel") != want:
+        out.append("security findings must have channel: private")
+    elif f.get("channel") not in ("public", "private"):
+        out.append("channel must be public or private")
+    return out
+
+
+def load_findings(hunt: Path):
+    for p in sorted((hunt / "findings").glob("*.json")):
+        try:
+            data = json.loads(p.read_text())
+            yield p, data if isinstance(data, dict) else None
+        except json.JSONDecodeError as e:
+            print(f"FAIL {p.name}: not valid JSON ({e})")
+            yield p, None
+
+
+def cmd_check(a):
+    hunt, scope = load_scope(a.slug)
+    bad = total = 0
+    for p, f in load_findings(hunt):
+        total += 1
+        problems = ["unreadable"] if f is None else finding_problems(hunt, scope, f)
+        bad += bool(problems)
+        print(f"{'FAIL' if problems else 'PASS'} {p.name}")
+        for x in problems:
+            print(f"  - {x}")
+    print(f"{total} findings, {bad} not ready")
+    return 1 if bad or not total else 0
+
+
+def fenced(body: str, lang=""):
+    ticks = "`" * max(3, 1 + max((len(m) for m in re.findall(r"`+", body)), default=0))
+    return f"{ticks}{lang}\n{body}\n{ticks}"
+
+
+def render(hunt: Path, scope: dict, number: int, f: dict):
+    src = hunt / "src"
+    o = [f"## {number}. {f['title']}", "",
+         f"**{f['kind'].capitalize()}** · {f['class']} · severity **{f['severity']}** · "
+         f"report it **{'privately' if f['channel'] == 'private' else 'in public'}**", "",
+         "### The code", ""]
+    for c in f["code"]:
+        extract = code_extract(src, c["file"], c["start"], c["end"])
+        where = f"{c['file']}:{c['start']}-{c['end']}"
+        m = re.fullmatch(r"(https://github\.com/.+)\.git", scope["source"])
+        if m:
+            where = f"[{where}]({m[1]}/blob/{scope['commit']}/{c['file']}#L{c['start']}-L{c['end']})"
+        body = "\n".join(f"{n:>4}  {t}" for n, t in enumerate(extract, c["start"]))
+        o += [where, "", fenced(body, Path(c["file"]).suffix.lstrip(".")), ""]
+    o += ["### The issue", "", f["issue"], "", "### What should happen", "", f["expected"], "",
+          "### So what", "", f["so_what"], "", "### What it means", "", f["meaning"], "",
+          "### Who hits it", "", *[f"- {x}" for x in f["use_cases"]], "",
+          "### Reproduce it", "", *[f"{i}. {x}" for i, x in enumerate(f["steps"], 1)], "",
+          "### Fix options", "", "| Fix | What changes | Effort | Time | Space | Risk |", "|---|---|---|---|---|---|"]
+    cell = lambda s: s.replace("|", "\\|").replace("\n", " ")
+    for x in f["fixes"]:
+        o.append("| " + " | ".join(cell(v) for v in (x["name"], x["what"], *(x["cost"][k] for k in COST_FIELDS))) + " |")
+    same = f["best_fix"] == f["appropriate_fix"]
+    o += ["", f"**Best fix:** {f['best_fix']}  ",
+          f"**Appropriate fix:** {f['appropriate_fix']}{' (same)' if same else ''}", "", f["why_this_fix"], "",
+          "### Proof", "", f"- Before: `evidence/{f['proof']['before']}` fails, as it should"]
+    o.append(f"- After: `evidence/{f['proof']['after']}` passes" if f["proof"].get("after") else "- After: no fix tested yet")
+    return "\n".join([*o, "", "### Duplicates checked", "", *[f"- {x}" for x in f["duplicates_checked"]], ""])
+
+
+def cmd_report(a):
+    hunt, scope = load_scope(a.slug)
+    ready, held = [], []
+    for p, f in load_findings(hunt):
+        (held if f is None or finding_problems(hunt, scope, f) else ready).append((p, f))
+    ready.sort(key=lambda x: SEVERITIES.index(x[1]["severity"]))
+    out = [f"# Findings: {scope['slug']}", "",
+           f"Commit `{scope['commit']}` ({scope['commit_date']}). {len(ready)} proven.", ""]
+    if any(f["channel"] == "private" for _, f in ready):
+        out += ["> Contains security findings. Do not publish this file.", ""]
+    out += [render(hunt, scope, i, f) for i, (_, f) in enumerate(ready, 1)]
+    if held:
+        out += ["## Held back", "", "These failed `embo check`:", "", *[f"- {p.name}" for p, _ in held], ""]
+    (hunt / "REPORT.md").write_text("\n".join(out))
+    print(f"{len(ready)} proven, {len(held)} held back. Written: {hunt / 'REPORT.md'}")
+    return 1 if held else 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="embo", description="Find, prove and fix bugs in a repo.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def add(name, fn, text):
+        p = sub.add_parser(name, help=text)
+        p.set_defaults(fn=fn)
+        return p
+    p = add("scope", cmd_scope, "clone a repo and pin the commit")
+    p.add_argument("target")
+    p.add_argument("--mode", choices=MODES, default="oss")
+    add("map", cmd_map, "measure the repo: languages, hot files, TODOs").add_argument("slug")
+    p = add("doctor", cmd_doctor, "prove the sandbox is sealed")
+    p.add_argument("--image", default="docker.io/library/node:22-bookworm")
+    p = add("prep", cmd_prep, "install dependencies in the sandbox (internet on)")
+    p.add_argument("slug")
+    p.add_argument("--image", required=True)
+    p.add_argument("--timeout", type=int, default=600)
+    p = add("run", cmd_run, "run a command in the sandbox (internet off) and keep the log")
+    p.add_argument("slug")
+    p.add_argument("--name", required=True, help="evidence log name")
+    p.add_argument("--patch", help="diff to apply first")
+    p.add_argument("--with", dest="with_file", action="append", default=[], help="file to place in /embo")
+    p.add_argument("--timeout", type=int, default=600)
+    add("check", cmd_check, "refuse findings without proof").add_argument("slug")
+    add("report", cmd_report, "write REPORT.md from findings that pass").add_argument("slug")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    cut = argv.index("--") if "--" in argv else len(argv)
+    a = ap.parse_args(argv[:cut])
+    a.command = argv[cut + 1:]
+    try:
+        return a.fn(a) or 0
+    except (EmboError, subprocess.SubprocessError, OSError) as e:
+        print(f"embo: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
